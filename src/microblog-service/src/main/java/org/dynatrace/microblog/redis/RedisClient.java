@@ -21,9 +21,14 @@ import io.opentracing.contrib.redis.common.TracingConfiguration;
 import io.opentracing.contrib.redis.jedis3.TracingJedisPool;
 import org.dynatrace.microblog.authservice.UserAuthServiceClient;
 import org.dynatrace.microblog.dto.Post;
+import org.dynatrace.microblog.dto.SpamPredictionRatings;
 import org.dynatrace.microblog.dto.User;
+import org.dynatrace.microblog.exceptions.SpamIngestionFailedException;
 import org.dynatrace.microblog.exceptions.InvalidJwtException;
+import org.dynatrace.microblog.exceptions.InvalidPostException;
 import org.dynatrace.microblog.exceptions.UserNotFoundException;
+import org.dynatrace.microblog.feedbackingestionservice.FeedbackIngestionServiceClient;
+import org.dynatrace.microblog.utils.SpamKBIngestionUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
@@ -53,6 +58,11 @@ public class RedisClient {
     private static final String POSTS_KEY_PREFIX = "posts";
     private static final String FOLLOWERS_KEY_PREFIX = "followers";
 
+    private static final String SPAM_PREDICTION_UPVOTERS_KEY_SUFFIX = "spamPrediction:upvoters";
+    private static final String SPAM_PREDICTION_DOWNVOTERS_KEY_SUFFIX = "spamPrediction:downvoters";
+
+    private static final String INGESTED_TO_SPAM_KB_KEY_PREFIX = "ingestedToSpamKB";
+
     private static final int REDIS_PORT = 6379;
     public static final int POST_TIMEOUT_SECONDS = 24 * 60 * 60;
 
@@ -72,6 +82,14 @@ public class RedisClient {
 
     private String getCombinedKey(String keyPrefix, String value) {
         return String.format("%s:%s", keyPrefix, value);
+    }
+
+    private String getSpamPredictionUpvotersKey(@NotNull String postId) {
+        return getCombinedKey(getCombinedKey(POST_KEY_PREFIX, postId), SPAM_PREDICTION_UPVOTERS_KEY_SUFFIX);
+    }
+
+    private String getSpamPredictionDownvotersKey(@NotNull String postId) {
+        return getCombinedKey(getCombinedKey(POST_KEY_PREFIX, postId), SPAM_PREDICTION_DOWNVOTERS_KEY_SUFFIX);
     }
 
     /**
@@ -119,14 +137,113 @@ public class RedisClient {
         }
     }
 
+    public void setSpamPredictedLabel(@NotNull String postId, boolean isSpamPredictedLabel) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String postKey = getCombinedKey(POST_KEY_PREFIX, postId);
+            jedis.hset(postKey, "isSpamPredictedLabel", String.valueOf(isSpamPredictedLabel));
+        }
+    }
+
+    public boolean getSpamPredictedLabel(@NotNull String postId) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String postKey = getCombinedKey(POST_KEY_PREFIX, postId);
+            String spamClassification = jedis.hget(postKey, "isSpamPredictedLabel");
+            return Boolean.parseBoolean(spamClassification);
+        }
+    }
+
+    public SpamPredictionRatings getSpamPredictionUserRatings(@NotNull String postId, @NotNull String userId) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            return readAndTransformSpamPredictionUserRating(postId, userId, jedis);
+        }
+    }
+
+    public void processUserSpamFeedback(@NotNull String postId, FeedbackIngestionServiceClient feedbackIngestionServiceClient) {
+        try (Jedis jedis = jedisPool.getResource()) {
+
+            Boolean postAlreadyIngested = Boolean.valueOf(jedis.get(getCombinedKey(INGESTED_TO_SPAM_KB_KEY_PREFIX, postId)));
+            if (Boolean.TRUE.equals(postAlreadyIngested)) {
+                return;
+            }
+
+            Set<String> upvoters = jedis.smembers(getSpamPredictionUpvotersKey(postId));
+            Set<String> downvoters = jedis.smembers(getSpamPredictionDownvotersKey(postId));
+
+            if (upvoters.size() == 1) {
+                jedis.expire(getSpamPredictionUpvotersKey(postId), POST_TIMEOUT_SECONDS);
+            }
+            if (downvoters.size() == 1) {
+                jedis.expire(getSpamPredictionDownvotersKey(postId), POST_TIMEOUT_SECONDS);
+            }
+
+            if (SpamKBIngestionUtils.hasRelevantUserFeedback(upvoters, downvoters)) {
+                boolean isSpamUserLabel = getSpamPredictedLabel(postId);
+                if (downvoters.size() > upvoters.size()) {
+                    isSpamUserLabel = !isSpamUserLabel;
+                }
+                String postText = jedis.hget(getCombinedKey(POST_KEY_PREFIX, postId), "body");
+                if (postText == null) {
+                    logger.warn("Post body for post with id {} is null, skipping spam feedback ingestion", postId);
+                    return;
+                }
+                String userLabel = isSpamUserLabel ? "spam" : "not_spam";
+
+                if (feedbackIngestionServiceClient.addNewSpamKnowledgeToIngestQueue(postText, userLabel)) {
+                    jedis.set(getCombinedKey(INGESTED_TO_SPAM_KB_KEY_PREFIX, postId), "true");
+                }
+            }
+        } catch (IOException e) {
+            logger.error("Error processing user spam feedback for post with id {}", postId, e);
+            throw new SpamIngestionFailedException(e.getMessage());
+        }
+    }
+
+    public void handleSpamPredictionUpvote(@NotNull String postId, @NotNull String userId) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            if (Boolean.FALSE.equals(jedis.exists(getCombinedKey(POST_KEY_PREFIX, postId)))) {
+                logger.warn("Could not find post with id {} for spam prediction upvote", postId);
+                throw new InvalidPostException("Post with this id does not exist.");
+            }
+
+            if (Boolean.TRUE.equals(jedis.sismember(getSpamPredictionUpvotersKey(postId), userId))) {
+                // remove the user from the upvoters if already contained
+                jedis.srem(getSpamPredictionUpvotersKey(postId), userId);
+            } else {
+                // add user to the upvoters set
+                jedis.sadd(getSpamPredictionUpvotersKey(postId), userId);
+                // remove the user from the downvoters set if contained
+                jedis.srem(getSpamPredictionDownvotersKey(postId), userId);
+            }
+        }
+    }
+
+    public void handleSpamPredictionDownvote(@NotNull String postId, @NotNull String userId) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            if (Boolean.FALSE.equals(jedis.exists(getCombinedKey(POST_KEY_PREFIX, postId)))) {
+                logger.warn("Could not find post with id {} for spam prediction upvote", postId);
+                throw new InvalidPostException("Post with this id does not exist.");
+            }
+            if (Boolean.TRUE.equals(jedis.sismember(getSpamPredictionDownvotersKey(postId), userId))) {
+                // remove the user from the downvoters if already contained
+                jedis.srem(getSpamPredictionDownvotersKey(postId), userId);
+            } else {
+                // add user to the downvoters set
+                jedis.sadd(getSpamPredictionDownvotersKey(postId), userId);
+                // remove the user from the upvoters set if contained
+                jedis.srem(getSpamPredictionUpvotersKey(postId), userId);
+            }
+        }
+    }
+
+
     @NotNull
-    public List<Post> getUserTimeline(String jwtToken, String userId) {
+    public List<Post> getUserTimeline(String userId) {
         List<String> postIds;
         try (Jedis jedis = jedisPool.getResource()) {
             // Get the timeline of the user
             postIds = jedis.lrange(getCombinedKey(TIMELINE_KEY, userId), 0, MAX_TIMELINE_ENTRIES);
 
-            return getPosts(jwtToken, postIds, jedis);
+            return getPosts(postIds, jedis);
         } catch (Exception e) {
             logger.error("Could not get user timeline", e);
             throw new RuntimeException("Could not get user timeline");
@@ -134,10 +251,10 @@ public class RedisClient {
     }
 
     @NotNull
-    private List<Post> getPosts(String jwtToken, List<String> postIds, Jedis jedis) throws UserNotFoundException, InvalidJwtException, IOException {
+    private List<Post> getPosts(List<String> postIds, Jedis jedis) throws UserNotFoundException, InvalidJwtException, IOException {
         List<Post> posts = new ArrayList<>();
         for (String postId : postIds) {
-            Post post = readAndTransformPost(jwtToken, postId, jedis);
+            Post post = readAndTransformPost(postId, jedis);
             if (post != null) {
                 posts.add(post);
             }
@@ -153,14 +270,14 @@ public class RedisClient {
      * @return list of posts of the user
      */
     public List<Post> getUserPosts(String jwt, String userName, int limit) throws UserNotFoundException, IOException, InvalidJwtException {
-        return getUserPostsById(jwt, this.userAuthServiceClient.getUserIdFromUsername(jwt, userName), 0, limit);
+        return getUserPostsById(this.userAuthServiceClient.getUserIdFromUsername(userName), 0, limit);
     }
 
-    private List<Post> getUserPostsById(String jwtToken, String userId, int start, int count) {
+    private List<Post> getUserPostsById(String userId, int start, int count) {
         List<Post> posts;
         try (Jedis jedis = jedisPool.getResource()) {
             List<String> postIds = jedis.lrange(getCombinedKey(POSTS_KEY_PREFIX, userId), start, start + count);
-            posts = getPosts(jwtToken, postIds, jedis);
+            posts = getPosts(postIds, jedis);
         } catch (Exception e) {
             logger.error("Could not get posts", e);
             throw new RuntimeException("Could not get posts");
@@ -170,40 +287,61 @@ public class RedisClient {
 
     /**
      * Gets a single post
-     * @param jwtToken the token of the logged in user
+     *
      * @param postId the post id of the post to be viewed
      * @return the post
      * @throws UserNotFoundException if the given user does not exists
-     * @throws IOException if the request to the user auth service fails
-     * @throws InvalidJwtException if the jwt is invalid
+     * @throws IOException           if the request to the user auth service fails
+     * @throws InvalidJwtException   if the jwt is invalid
      */
     @Nullable
-    public Post getPost(String jwtToken, String postId) throws UserNotFoundException, IOException, InvalidJwtException {
+    public Post getPost(String postId) throws UserNotFoundException, IOException, InvalidJwtException {
         try (Jedis jedis = jedisPool.getResource()) {
-            return readAndTransformPost(jwtToken, postId, jedis);
+            return readAndTransformPost(postId, jedis);
         }
     }
 
     @Nullable
-    private Post readAndTransformPost(String jwtToken, String postId, Jedis jedis) throws UserNotFoundException, InvalidJwtException, IOException {
+    private Post readAndTransformPost(String postId, Jedis jedis) throws UserNotFoundException, InvalidJwtException, IOException {
         Map<String, String> postMap = jedis.hgetAll(getCombinedKey(POST_KEY_PREFIX, postId));
         if (postMap.isEmpty()) {
             logger.warn("Could not get post with id {}", postId);
             return null;
         }
-        String userName = this.userAuthServiceClient.getUserNameForUserId(jwtToken, postMap.get("userId"));
+        String userName = this.userAuthServiceClient.getUserNameForUserId(postMap.get("userId"));
         String body = postMap.get("body");
         String imageUrl = postMap.get("imageUrl");
         Date timestamp = new Date(Long.parseLong(postMap.get("time")));
+        String spamClassification = postMap.get("isSpamPredictedLabel");
+        Boolean isSpamPredictedLabel = spamClassification == null? null : Boolean.valueOf(spamClassification);
 
-        return new Post(postId, userName, body, imageUrl, timestamp);
+        return new Post(postId, userName, body, imageUrl, timestamp, isSpamPredictedLabel);
     }
 
-    public List<Post> getTimeline(String jwtToken) {
+    private SpamPredictionRatings readAndTransformSpamPredictionUserRating(String postId, String userId, Jedis jedis) {
+        Map<String, String> postMap = jedis.hgetAll(getCombinedKey(POST_KEY_PREFIX, postId));
+        if (postMap.isEmpty()) {
+            logger.warn("Could not get post with id {}", postId);
+            return null;
+        }
+
+        Set<String> upvoters = jedis.smembers(getSpamPredictionUpvotersKey(postId));
+        Set<String> downvoters = jedis.smembers(getSpamPredictionDownvotersKey(postId));
+
+        Boolean isUpvotedByUser = upvoters.contains(userId);
+        Boolean isDownvotedByUser = downvoters.contains(userId);
+
+        Integer spamPredictionUserUpvotes = upvoters.size();
+        Integer spamPredictionUserDownvotes = downvoters.size();
+
+        return new SpamPredictionRatings(spamPredictionUserUpvotes, spamPredictionUserDownvotes, isUpvotedByUser, isDownvotedByUser);
+    }
+
+    public List<Post> getTimeline() {
         List<Post> posts;
         try (Jedis jedis = jedisPool.getResource()) {
             List<String> postIds = jedis.lrange(TIMELINE_KEY, 0, 50);
-            posts = getPosts(jwtToken, postIds, jedis);
+            posts = getPosts(postIds, jedis);
         } catch (Exception e) {
             logger.error("Could not get timeline", e);
             throw new RuntimeException("Could not get timeline");
@@ -239,7 +377,31 @@ public class RedisClient {
         }
     }
 
-    public Collection<User> getFollowers(String jwtToken, String userId) {
+    public void unfollow(String currentUserId, String userId) {
+        Long followedRemovedSuccess;
+        Long followerRemovedSuccess;
+        try (Jedis jedis = jedisPool.getResource()) {
+            followedRemovedSuccess = jedis.zrem(
+                    getCombinedKey(FOLLOWED_KEY_PREFIX, currentUserId),
+                    userId);
+            followerRemovedSuccess = jedis.zrem(
+                    getCombinedKey(FOLLOWERS_KEY_PREFIX, userId),
+                    currentUserId);
+        } catch (Exception e) {
+            logger.error("Could not get User id for username", e);
+            throw new RuntimeException("Could not get User id for username");
+        }
+
+        if (followedRemovedSuccess == 1 && followerRemovedSuccess == 1) {
+            logger.info("User with id {} unfollowed user with id {}", currentUserId, userId);
+        } else if (followedRemovedSuccess == 0 && followerRemovedSuccess == 0) {
+            logger.info("User with id {} was not following user with id {}", currentUserId, userId);
+        } else {
+            logger.error("Inconsistent database state for followed/following.");
+        }
+    }
+
+    public Collection<User> getFollowers(String userId) {
         Set<User> followers;
         try (Jedis jedis = jedisPool.getResource()) {
             Set<String> followerIds = jedis.zrange("followers:" + userId, 0, -1);
@@ -249,7 +411,7 @@ public class RedisClient {
             }
             followers = new HashSet<>();
             for (String followerId : followerIds) {
-                User user = new User(Integer.parseInt(followerId), this.userAuthServiceClient.getUserNameForUserId(jwtToken, followerId));
+                User user = new User(Integer.parseInt(followerId), this.userAuthServiceClient.getUserNameForUserId(followerId));
                 followers.add(user);
                 logger.info(String.format("follower of %s = %s", userId, user.getUserName()));
             }
@@ -258,6 +420,15 @@ public class RedisClient {
             throw new RuntimeException("Could not get followers from redis");
         }
         return followers;
+    }
+
+    public boolean isFollowing(String userId, String otherUserId) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            return jedis.zscore(getCombinedKey(FOLLOWED_KEY_PREFIX, userId), otherUserId) != null;
+        } catch (Exception e) {
+            logger.error("Could not check if user is following", e);
+            throw new RuntimeException("Could not check if user is following");
+        }
     }
 
     // UNUSED CURRENTLY
@@ -273,7 +444,7 @@ public class RedisClient {
             }
             commonFollowers = new HashSet<>();
             for (String followerId : followers) {
-                User user = new User(Integer.parseInt(followerId), this.userAuthServiceClient.getUserNameForUserId(jwtToken, followerId));
+                User user = new User(Integer.parseInt(followerId), this.userAuthServiceClient.getUserNameForUserId(followerId));
                 commonFollowers.add(user);
                 logger.info(String.format("common followers of %s and %s = %s", userId, otherUserId, user.getUserName()));
             }

@@ -19,13 +19,12 @@ const bcrypt = require('bcrypt');
 const router = express.Router();
 const database = require('../utils/database');
 const jwtUtil = require('../utils/jwt');
-const jwt = require('jwt-simple');
 
 const ALPHANUMERIC_REGEX = /^\w+$/;
 
-router.post('/register', async function (req, res) {
-    const username = req.body.username;
-    const password = req.body.password;
+router.get('/register', async function (req, res) {
+    const username = req.query.username;
+    const password = req.query.password;
 
     if (!ALPHANUMERIC_REGEX.test(username)) {
         res.status(400).json({ message: "Only numbers, underscores, upper- and lowercase letters are allowed in the username." })
@@ -55,59 +54,63 @@ router.post('/register', async function (req, res) {
     });
 });
 
-router.post('/login', async function (req, res) {
-    const username = req.body.username;
-    const password = req.body.password;
+router.get('/login', async function (req, res, next) {
+    try {
+        const username = req.query.username;
+        const password = req.query.password;
 
-    // check if user exists
-    const result = await database.dbConnection.query(database.checkUserExistsQuery, [ username ]);
-    if (result[0].length < 1) {
-        res.status(404).json({ message: "Given user does not exists!" })
-        return
-    }
-
-    const user = result[0][0];
-    const roles = await database.dbConnection.query(database.selectUserWithRole, [ user.id ]).then((response) => {
-        const userWithRoles = response[0];
-        if (userWithRoles.length === 0) {
-            return [];
+        // check if user exists
+        // vulnerable to sql injection because prepared statements are not used
+        // https://snyk.io/de/blog/preventing-sql-injection-attacks-node-js/
+        const vulnerableQuery = database.checkUserExistsQuery.replace('?', `"${username}"`);
+        const result = await database.dbConnection.query(vulnerableQuery);
+        if (result[0].length < 1) {
+            res.status(404).json({message: "Given user does not exists!"})
+            return
         }
 
-        const userRoles = [];
-        userWithRoles.forEach(user => {
-            if (user.role_name !== null) {
-                userRoles.push("" + user.role_name);
+        const user = result[0][0];
+        const roles = await database.dbConnection.query(database.selectUserWithRole, [user.id]).then((response) => {
+            const userWithRoles = response[0];
+            if (userWithRoles.length === 0) {
+                return [];
+            }
+
+            const userRoles = [];
+            userWithRoles.forEach(user => {
+                if (user.role_name !== null) {
+                    userRoles.push("" + user.role_name);
+                }
+            });
+
+            return userRoles;
+        });
+
+
+        bcrypt.compare(password, user.password_hash, function (err, compareResult) {
+            if (compareResult) {
+                res.json({
+                    result: "successfully logged in!",
+                    jwt: jwtUtil.generateJwtAccessToken(username, user.id, roles)
+                })
+            } else {
+                res.status(401).json({message: 'Wrong password!'})
             }
         });
 
-        return userRoles;
-    });
-
-
-    bcrypt.compare(password, user.password_hash, function (err, compareResult) {
-        if (compareResult) {
-            res.json({
-                result: "successfully logged in!",
-                jwt: jwtUtil.generateJwtAccessToken(username, user.id, roles)
-            })
-        } else {
-            res.status(401).json({ message: 'Wrong password!' })
-        }
-    });
+    } catch (err) {
+        console.error(err);
+        next(err);
+    }
 });
 
 router.post('/username', async function (req, res) {
     if (!req.body)
         return res.sendStatus(400)
 
-    const jwtToken = req.body.jwt;
     const userId = req.body.userid;
 
     try {
-        // Vulnerable, because no algorithm is enforced for decoding
-        // https://security.snyk.io/vuln/SNYK-JS-JWTSIMPLE-174523
-        jwt.decode(jwtToken, jwtUtil.JwtPublic);
-
         // get userId for username
         const result = await database.dbConnection.query(database.selectUserNameQuery, [ userId ])
 
@@ -116,25 +119,18 @@ router.post('/username', async function (req, res) {
         } else {
             res.sendStatus(404)
         }
-
     } catch (ex) {
         return res.sendStatus(401);
     }
-
 });
 
 router.post('/useridForName', async function (req, res) {
     if (!req.body)
         return res.sendStatus(400)
 
-    const jwtToken = req.body.jwt;
     const username = req.body.username;
 
     try {
-        // Vulnerable, because no algorithm is enforced for decoding
-        // https://security.snyk.io/vuln/SNYK-JS-JWTSIMPLE-174523
-        jwt.decode(jwtToken, jwtUtil.JwtPublic);
-
         // get userId for username
         const result = await database.dbConnection.query(database.selectIdForName, [ username ])
 

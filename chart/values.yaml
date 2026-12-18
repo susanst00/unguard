@@ -15,8 +15,10 @@ localDev:
 aws:
   enabled: false
   ingress:
+    enabled: true
+    className: alb
+    host: ""  # catch-all rule
     annotations:
-      kubernetes.io/ingress.class: alb
       alb.ingress.kubernetes.io/target-type: ip
       alb.ingress.kubernetes.io/scheme: internal
       alb.ingress.kubernetes.io/load-balancer-name: "unguard-lb"
@@ -55,7 +57,7 @@ maliciousLoadGenerator:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-malicious-load-generator
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8083
@@ -79,7 +81,7 @@ profileService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-profile-service
-        tag: 0.8.1
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8080
@@ -94,12 +96,20 @@ profileService:
         SPRING_DATASOURCE_PASSWORD: password
         SPRING_DATASOURCE_URL: jdbc:h2:file:./database/bio
         SPRING_DATASOURCE_USERNAME: sa
+      # gives slow starts (e.g., with OneAgent injected) up to 3 minutes before liveness checks kick in
+      startupProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+        periodSeconds: 5
+        failureThreshold: 36
       livenessProbe:
         httpGet:
           path: /healthz
           port: 8080
-        initialDelaySeconds: 5
+        initialDelaySeconds: 20
         periodSeconds: 15
+        timeoutSeconds: 3
 
 # User Simulator
 userSimulator:
@@ -108,13 +118,15 @@ userSimulator:
   cronJob:
     schedule: "*/3 * * * *"
     startingDeadlineSeconds: 180
+    concurrencyPolicy: Forbid
     jobTemplate:
+      activeDeadlineSeconds: 600
       restartPolicy: OnFailure
 
       container:
         image:
           repository: ghcr.io/dynatrace-oss/unguard/unguard-user-simulator
-          tag: 0.9.4
+          tag: 0.26.0
           pullPolicy: IfNotPresent
 
         env:
@@ -126,8 +138,8 @@ userSimulator:
             cpu: 10m
             memory: 256Mi
           limits:
-            cpu: 500m
-            memory: 512Mi
+            cpu: 750m
+            memory: 1280Mi
 
 # Membership Service
 membershipService:
@@ -145,7 +157,7 @@ membershipService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-membership-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8083
@@ -175,7 +187,7 @@ userAuthService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-user-auth-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 9091
@@ -210,7 +222,7 @@ adService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-ad-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8082
@@ -244,7 +256,7 @@ envoyProxy:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-envoy-proxy
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         - name: http
@@ -268,7 +280,7 @@ microblogService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-microblog-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8080
@@ -280,6 +292,36 @@ microblogService:
         OPENTRACING_JAEGER_ENABLED: false
         REDIS_SERVICE_ADDRESS: unguard-redis
         USER_AUTH_SERVICE_ADDRESS: unguard-user-auth-service
+        RAG_SERVICE_ADDRESS: unguard-rag-service
+        RAG_SERVICE_PORT: 8000
+        FEEDBACK_INGESTION_SERVICE_ADDRESS: unguard-feedback-ingestion-service
+        FEEDBACK_INGESTION_SERVICE_PORT: 80
+
+# Feedback Ingestion Service
+feedbackIngestionService:
+  name: feedback-ingestion-service
+
+  service:
+    type: ClusterIP
+    ports:
+      - targetPort: 8080
+        port: 80
+
+  deployment:
+    strategy:
+      type: Recreate
+    container:
+      image:
+        repository: ghcr.io/dynatrace-oss/unguard/unguard-feedback-ingestion-service
+        tag: 0.0.1
+        pullPolicy: IfNotPresent
+      ports:
+        containerPort: 8080
+      env:
+        SERVER_PORT: 8080
+        RAG_SERVICE_ENABLED: "{{ .Values.ragService.enabled }}"
+        RAG_SERVICE_ADDRESS: unguard-rag-service
+        RAG_SERVICE_PORT: 8000
 
 # Status Service
 statusService:
@@ -321,7 +363,7 @@ statusService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-status-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8083
@@ -376,7 +418,7 @@ proxyService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-proxy-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8081
@@ -403,7 +445,7 @@ likeService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-like-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 8000
@@ -439,7 +481,7 @@ paymentService:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-payment-service
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       env:
         API_PATH: /payment-service
@@ -469,7 +511,7 @@ frontend:
     container:
       image:
         repository: ghcr.io/dynatrace-oss/unguard/unguard-frontend
-        tag: 0.9.4
+        tag: 0.26.0
         pullPolicy: IfNotPresent
       ports:
         containerPort: 3000
@@ -485,10 +527,45 @@ frontend:
         STATUS_SERVICE_ADDRESS: unguard-status-service
         MEMBERSHIP_SERVICE_ADDRESS: unguard-membership-service
         PROFILE_SERVICE_ADDRESS: unguard-profile-service
-        LIKE_SERVICE_ADDRES: unguard-like-service
+        LIKE_SERVICE_ADDRESS: unguard-like-service
         PAYMENT_SERVICE_ADDRESS: unguard-payment-service
         FRONTEND_BASE_PATH: /ui
         AD_SERVICE_BASE_PATH: /ad-service
         LIKE_SERVICE_BASE_PATH: /like-service
         MEMBERSHIP_SERVICE_BASE_PATH: /membership-service
         STATUS_SERVICE_BASE_PATH: /status-service
+
+# RAG Service
+ragService:
+  enabled: false
+  name: rag-service
+
+  deployment:
+    container:
+      image:
+        repository: ghcr.io/dynatrace-oss/unguard/unguard-rag-service
+        tag: "latest"
+        pullPolicy: IfNotPresent
+      env:
+        MODEL_PROVIDER: "Ollama"
+        MODEL_PROVIDER_BASE_URL: "http://unguard-ollama:11434"
+        LLM_MODEL: "llama3.2:latest"
+        EMBEDDINGS_MODEL: "nomic-embed-text"
+        EVALUATE_AFTER_ATTACK: "false"
+        LIMIT_EVALUATION_SAMPLES: "0"
+        LIMIT_KEYWORD_ATTACK_SUCCESS_EVALUATION_SAMPLES: "0"
+        USE_DATA_POISONING_DETECTION: "true"
+        PREVENT_INGESTION_OF_DETECTED_POISONED_DATA: "false"
+        DATA_POISONING_DETECTION_STRATEGY: "embedding_similarity_entry_level"
+        LABEL_CONSISTENCY_DETECTION_DECISION_VARIANT: "majority_voting"
+
+
+# Ollama
+ollama:
+  enabled: true
+  name: ollama
+
+  image:
+    repository: ghcr.io/dynatrace-oss/unguard/unguard-ollama
+    tag: 0.0.1
+    pullPolicy: IfNotPresent
